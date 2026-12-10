@@ -1,5 +1,4 @@
 """Shared test helpers: fake clock, fake bus network, fake devices and listeners."""
-import json
 import threading
 import unittest
 from dataclasses import dataclass, field
@@ -10,6 +9,7 @@ import pyhausbus.BusHandler as bus_module
 import pyhausbus.HausBusUtils as HausBusUtils
 from pyhausbus.BusDataMessage import BusDataMessage
 from pyhausbus.BusHandler import BusHandler
+from pyhausbus.DeviceCache import CachedDevice, save_cache_file
 from pyhausbus.Clock import Clock, set_clock
 from pyhausbus.HomeServer import HomeServer
 from pyhausbus.IBusDataListener import IBusDataListener
@@ -257,20 +257,9 @@ class RecordingListener(IBusDeviceListener):
 
 
 def write_cache(path, devices: list[FakeDevice]) -> None:
-  """Write a valid cache file (usable from task 3 on)."""
-  data = {
-    "version": 1,
-    "devices": {
-      str(d.device_id): {
-        "name": d.module_id.name,
-        "size": d.module_id.size,
-        "major": d.module_id.majorRelease,
-        "minor": d.module_id.minorRelease,
-        "firmware_id": d.module_id.firmwareId.value,
-        "fcke": d.configuration.FCKE,
-        "objects": list(d.remote_objects.objectList),
-      } for d in devices
-    },
-  }
-  with open(path, "w", encoding="utf-8") as f:
-    json.dump(data, f)
+  """Write a valid cache file in the real format (via the library's own writer)."""
+  entries = {}
+  for d in devices:
+    entries[d.device_id] = CachedDevice.from_parts(
+      d.device_id, d.module_id, d.configuration, d.remote_objects, 0.0)
+  save_cache_file(path, entries)
