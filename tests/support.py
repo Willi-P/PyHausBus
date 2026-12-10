@@ -32,19 +32,26 @@ class FakeClock(Clock):
   def __init__(self):
     self._now = 0.0
     self._hooks: list[Callable[[], None]] = []
+    self._lock = threading.RLock()
 
   def monotonic(self) -> float:
-    return self._now
+    with self._lock:
+      return self._now
 
   def add_tick_hook(self, fn: Callable[[], None]) -> None:
-    self._hooks.append(fn)
+    with self._lock:
+      self._hooks.append(fn)
 
   def run_hooks(self) -> None:
-    for hook in list(self._hooks):
+    with self._lock:
+      hooks = list(self._hooks)
+    for hook in hooks:  # outside the lock: hooks may call back into the clock
       hook()
 
   def advance(self, seconds: float) -> None:
-    self._now += seconds
+    with self._lock:
+      # rounding avoids float drift (10 * 0.1 != 1.0)
+      self._now = round(self._now + seconds, 9)
 
   def _step(self, remaining: float) -> float:
     step = min(TICK, remaining)
@@ -86,7 +93,7 @@ class FakeDevice:
   module_id: ModuleId
   configuration: Configuration
   remote_objects: RemoteObjects
-  drop: dict = field(default_factory=dict)  # function id -> number of requests to drop
+  drop: dict[int, int] = field(default_factory=dict)  # function id -> number of requests to drop
   silent: bool = False
 
 
@@ -109,7 +116,7 @@ class SentPacket:
   time: float
   receiver_device: int
   function_id: int
-  targets: list
+  targets: list[str]
 
 
 class FakeNetwork:
@@ -171,12 +178,20 @@ class BusTestCase(unittest.TestCase):
     transmit_patcher.start()
     self.addCleanup(transmit_patcher.stop)
 
-    Templates.get_instance().wait_until_loaded()
+    self.assertTrue(Templates.get_instance().wait_until_loaded())
+    RecordingListener.instances.clear()
 
   def flush(self) -> None:
     self.clock.run_hooks()
 
   def tearDown(self):
+    try:
+      for listener in RecordingListener.instances:
+        self.assertEqual(listener.violations, [], "callback ran while store lock was held")
+    finally:
+      self._shutdown()
+
+  def _shutdown(self):
     try:
       if HomeServer._instance is not None:
         HomeServer._instance.shutdown()
@@ -211,14 +226,19 @@ class SelfRemovingListener(IBusDataListener):
 
 
 class RecordingListener(IBusDeviceListener):
+  instances: list["RecordingListener"] = []
+
   def __init__(self, store_lock):
+    RecordingListener.instances.append(self)
+    self.violations: list[str] = []
     self.store_lock = store_lock
     self.events: list[tuple] = []
     self.result = True
     self.on_new: Callable[[int], None] | None = None
 
   def _check_unlocked(self):
-    assert not self.store_lock.locked(), "listener called while store lock is held"
+    if self.store_lock.locked():
+      self.violations.append("callback while store lock held")
 
   def newDeviceDetected(self, device_id, model_type, module_id, configuration, channels):
     self._check_unlocked()

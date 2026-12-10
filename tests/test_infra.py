@@ -8,7 +8,7 @@ from pyhausbus.UdpReceiveWorker import UdpReceiveWorker
 from pyhausbus.de.hausbus.homeassistant.proxy.Controller import Controller
 from pyhausbus.de.hausbus.homeassistant.proxy.controller.params.EFirmwareId import EFirmwareId
 from pyhausbus.de.hausbus.homeassistant.proxy.controller.params.EIndex import EIndex
-from tests.support import BusTestCase, parse_packet
+from tests.support import BusTestCase, RecordingListener, parse_packet
 
 
 class InfraTest(BusTestCase):
@@ -31,9 +31,19 @@ class InfraTest(BusTestCase):
         ev = threading.Event(); self.clock.add_tick_hook(lambda: self.clock.monotonic() >= 1.0 and ev.set())
         start = self.clock.monotonic()
         self.assertTrue(self.clock.wait(ev, 3.0))
-        self.assertAlmostEqual(self.clock.monotonic() - start, 1.0, delta=0.11)
+        self.assertAlmostEqual(self.clock.monotonic() - start, 1.0, delta=0.001)
         self.assertFalse(self.clock.wait(threading.Event(), 2.0))
 
     def test_templates_wait_until_loaded(self):
         self.assertTrue(Templates.get_instance().wait_until_loaded(timeout=10))
         self.assertIsNotNone(Templates.get_instance().getModuleName(EFirmwareId.HBC, 0x18))
+
+    def test_recording_listener_records_violation_under_lock(self):
+        lock = threading.Lock()
+        listener = RecordingListener(lock)
+        listener.newDeviceDetected(1, "x", None, None, [])
+        self.assertEqual(listener.violations, [])
+        with lock:
+            listener.newDeviceDetected(2, "x", None, None, [])
+        self.assertEqual(len(listener.violations), 1)
+        listener.violations.clear()  # expected here; keep tearDown check green
