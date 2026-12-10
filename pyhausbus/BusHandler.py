@@ -38,7 +38,8 @@ class BusHandler:
   _module_cache = {}
   _receive_worker = None
   broadcastIp: str | None = None
-  _discoveryActive: bool = False
+  _broadcast_fixed: bool = False
+  _broadcast_learned: bool = False
   autostart_threads: bool = True
   priority = staticmethod(priority)
 
@@ -51,6 +52,8 @@ class BusHandler:
   def __init__(self):
     if BusHandler._singleInstance is None:
       self.broadcastTargets = []
+      self.broadcastIps = []
+      self.localIps = set()
       
       self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
       self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
@@ -93,18 +96,21 @@ class BusHandler:
     self._module_cache[module_name] = module
     return module
 
-  def setDiscoveryActive(self, active: bool):
-    self._discoveryActive = active
-    
-  def setBroadcastIp(self, fixedBroadcastIp):
+  def setBroadcastIp(self, fixedBroadcastIp: str) -> None:
+    """Set a fixed broadcast address; it is never overwritten by learning."""
     LOGGER.debug(f"new fixed broadcastIp = {fixedBroadcastIp}")
-    self.broadcastIp = fixedBroadcastIp;
+    self.broadcastIp = fixedBroadcastIp
+    self._broadcast_fixed = True
+
+  def has_send_targets(self) -> bool:
+    return self._broadcast_fixed or bool(self.broadcastIps)
 
   def _getBroadcastIp(self):
     """Collect broadcast addresses of all local interfaces."""
 
     self.broadcastIps = []
     self.broadcastTargets = []
+    self.localIps = set()
 
     try:
         for iface in netifaces.interfaces():
@@ -123,6 +129,7 @@ class BusHandler:
                     strict=False,
                 )
 
+                self.localIps.add(ip_addr)
                 self.broadcastTargets.append(
                     {
                         "network": network,
@@ -135,13 +142,8 @@ class BusHandler:
         # Duplikate entfernen
         self.broadcastIps = list(dict.fromkeys(self.broadcastIps))
 
-        if self.broadcastIps:
-           self.broadcastIp = self.broadcastIps[0]
-           LOGGER.debug(
-             "initital broadcastIp = %s",
-             self.broadcastIp,
-           )
-
+        if not self.broadcastIps:
+            LOGGER.error("no network interface with a broadcast address found")
 
         LOGGER.debug(
             "broadcastTargets = %s",
@@ -159,6 +161,26 @@ class BusHandler:
             err,
         )
 
+  def _learn_broadcast(self, senderObjectId, sender_ip) -> None:
+    """Learn the broadcast address of the network a foreign device answered from."""
+    if self._broadcast_fixed or not sender_ip or sender_ip in self.localIps:
+      return
+    if getDeviceId(senderObjectId) in INTERNAL_DEVICE_IDS:
+      return
+    try:
+      sender_address = IPv4Address(sender_ip)
+    except ValueError:
+      LOGGER.debug("Invalid sender IP: %s", sender_ip)
+      return
+    for target in self.broadcastTargets:
+      if sender_address in target["network"]:
+        broadcast = target["broadcast"]
+        if not self._broadcast_learned or broadcast != self.broadcastIp:
+          LOGGER.debug("broadcastIp learned: %s (was %s)", broadcast, self.broadcastIp)
+        self.broadcastIp = broadcast
+        self._broadcast_learned = True
+        return
+
   def busDataReceived(self, senderObjectId, receiverObjectId, functionId, functionData, gateway, corrupted:bool, sender_ip=None):
     # Es kann entweder eine Antwort oder Event des Senders sein oder ein Aufruf auf dem Empfänger
     featureClassId = 0
@@ -170,29 +192,7 @@ class BusHandler:
       featureClassId = getClassId(senderObjectId)
       identifierId = senderObjectId
     
-    if self._discoveryActive and sender_ip:
-      try:
-        sender_address = IPv4Address(sender_ip)
-
-        for target in self.broadcastTargets:
-            network = target["network"]
-            broadcast = target["broadcast"]
-
-            if sender_address in network:
-                self._discoveryActive = False
-
-                if broadcast != self.broadcastIp:
-                    LOGGER.debug(
-                        "broadcastIp changed from %s to %s",
-                        self.broadcastIp,
-                        broadcast,
-                    )
-                    self.broadcastIp = broadcast
-
-                break
-
-      except ValueError:
-        LOGGER.debug("Invalid sender IP: %s", sender_ip)
+    self._learn_broadcast(senderObjectId, sender_ip)
 
     # fixed lookup table
     className = ProxyFactory.getBusClassNameFor(featureClassId, functionId)
@@ -229,7 +229,9 @@ class BusHandler:
 
   def _current_targets(self) -> list[str]:
     """Destination addresses, decided when the packet actually leaves the queue."""
-    return self.broadcastIps if self._discoveryActive else [self.broadcastIp]
+    if self._broadcast_fixed or self._broadcast_learned:
+      return [self.broadcastIp]
+    return list(self.broadcastIps)
 
   def _send_now(self, udpData:bytearray) -> None:
     targets = self._current_targets()

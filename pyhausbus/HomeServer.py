@@ -6,7 +6,7 @@ from pyhausbus.BusHandler import BusHandler
 from pyhausbus.Clock import get_clock
 from pyhausbus.DeviceCache import CachedDevice
 from pyhausbus.DeviceStore import DeviceStore
-from pyhausbus.HausBusUtils import HOMESERVER_DEVICE_ID
+from pyhausbus.HausBusUtils import HOMESERVER_DEVICE_ID, INTERNAL_DEVICE_IDS
 from pyhausbus.HausBusUtils import LOGGER
 import pyhausbus.HausBusUtils as HausBusUtils
 from pyhausbus.IBusDataListener import IBusDataListener
@@ -66,6 +66,8 @@ class HomeServer(IBusDataListener):
             Templates.get_instance()
             self.bushandler = BusHandler.getInstance()
             self.bushandler.wait_until_ready()
+            if not self.bushandler.has_send_targets():
+                raise OSError("no broadcast interface found")
             # store and refresher exist before this object is registered as bus
             # listener, so busDataReceived never sees them half-built
             self._store = DeviceStore()
@@ -248,7 +250,6 @@ class HomeServer(IBusDataListener):
 
     def searchDevices(self):
         self._refresher.rearm_all()  # manual action
-        self.bushandler.setDiscoveryActive(True)
         controller = Controller(0)
         groupMask = MGroupMask(0)
         groupMask.setGruppe1(True)
@@ -328,7 +329,7 @@ class HomeServer(IBusDataListener):
     def is_internal_device(self, deviceId:int) -> bool:
         # if deviceId in [110, 503, 1000, 1541, 3422, 4000, 4001, 4002, 4003, 4004, 4005, 4009, 4096, 5068, 8192, 8270, 11581, 12223, 12622, 13976, 14896, 18343, 19075, 20043, 21336, 22909, 24261, 25661, 25874, 28900, 3423, 4006, 4008]:
         #   return True
-        return deviceId in {HOMESERVER_DEVICE_ID, 9999, 12222}
+        return deviceId in INTERNAL_DEVICE_IDS
 
     def get_configuration_from_cache(self, device_id: int) -> Configuration | None:
         """Pure lookup in the store, never bus traffic."""
