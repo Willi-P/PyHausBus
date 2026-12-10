@@ -19,6 +19,16 @@ EVENTS_START = 200
 RESULT_START = 128
 
 
+class _NoWorker:
+  """Null object used instead of the UdpReceiveWorker when autostart_threads is False."""
+
+  def wait_until_ready(self, timeout: float = 5) -> None:
+    pass
+
+  def stop(self) -> None:
+    pass
+
+
 class BusHandler:
 
   _singleInstance = None
@@ -28,6 +38,7 @@ class BusHandler:
   _receive_worker = None
   broadcastIp: str | None = None
   _discoveryActive: bool = False
+  autostart_threads: bool = True
 
   @staticmethod
   def getInstance():
@@ -41,8 +52,11 @@ class BusHandler:
       
       self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
       self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-      self._receive_worker = UdpReceiveWorker(self.busDataReceived)
-      self._receive_worker.startWorker()
+      if BusHandler.autostart_threads:
+        self._receive_worker = UdpReceiveWorker(self.busDataReceived)
+        self._receive_worker.startWorker()
+      else:
+        self._receive_worker = _NoWorker()
       self._getBroadcastIp()
 
   def wait_until_ready(self, timeout: float = 5) -> None:
@@ -215,6 +229,9 @@ class BusHandler:
     LOGGER.debug(UdpReceiveWorker.UDP_GATEWAY + " COMMAND OUT " + debug)
     LOGGER.debug(UdpReceiveWorker.UDP_GATEWAY + " DATA OUT " + HausBusUtils.formatBytes(udpData)+" // "+str(targets))
 
+    self._transmit(udpData, targets)
+
+  def _transmit(self, udpData:bytearray, targets:list[str]) -> None:
     try:
       for target in targets:
         self.sock.sendto(udpData, (target, UDP_PORT))

@@ -21,5 +21,11 @@ Documentation = "https://www.haus-bus.de/"
 python = ">=3.9"
 netifaces = ">=0.11.0"
 
+[tool.poetry.group.dev.dependencies]
+pytest = ">=8"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
 [tool.poetry.urls]
 "Bug Tracker" = "https://github.com/hausbus/PyHausBus/issues"

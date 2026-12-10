@@ -28,6 +28,7 @@ class Templates:
         self.module_types: Dict['ModuleType', str] = {}
         self.feature_names: Dict['ModuleType', List['FeatureEntry']] = {}
 
+        self._loaded = threading.Event()
         thread = threading.Thread(target=self._load_templates, daemon=True)
         thread.start()
      
@@ -77,6 +78,11 @@ class Templates:
             LOGGER.debug(f"feature names = {len(self.feature_names)}")
         except Exception as e:
             LOGGER.error(f"Fehler beim Initialisieren der Templates: {e}")
+        finally:
+            self._loaded.set()
+
+    def wait_until_loaded(self, timeout: float = 10.0) -> bool:
+        return self._loaded.wait(timeout)
 
     @classmethod
     def get_instance(cls):
