@@ -15,6 +15,11 @@ class Clock:
   def wait(self, event: threading.Event, timeout: float) -> bool:
     return event.wait(timeout)
 
+  def wall_time(self) -> float:
+    """Wall-clock time (epoch seconds). Only for persisted timestamps such as
+    last_seen in the device cache, never for measuring waits."""
+    return time.time()
+
 
 _clock: Clock = Clock()
 

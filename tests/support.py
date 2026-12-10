@@ -24,6 +24,8 @@ from pyhausbus.de.hausbus.homeassistant.proxy.controller.params.ESlotType import
 from pyhausbus.de.hausbus.homeassistant.proxy.controller.params.MLogicalButtonMask import MLogicalButtonMask
 
 TICK = 0.1
+WALL_EPOCH = 1_700_000_000.0  # FakeClock.wall_time() at monotonic 0
+EPSILON = 1e-9
 FLUSH_STEP = 0.5
 FLUSH_LIMIT = 600.0
 
@@ -39,6 +41,10 @@ class FakeClock(Clock):
   def monotonic(self) -> float:
     with self._lock:
       return self._now
+
+  def wall_time(self) -> float:
+    with self._lock:
+      return round(WALL_EPOCH + self._now, 6)
 
   def add_tick_hook(self, fn: Callable[[], None]) -> None:
     with self._lock:
@@ -97,6 +103,7 @@ class FakeDevice:
   remote_objects: RemoteObjects
   drop: dict[int, int] = field(default_factory=dict)  # function id -> number of requests to drop
   silent: bool = False
+  delay: float = 0.0  # answers arrive this many seconds after the request was transmitted
 
 
 def make_device(device_id: int, objects: list[tuple[int, int]], fcke: int = 0x18,
@@ -126,23 +133,40 @@ class FakeNetwork:
     self.clock = clock
     self.devices: dict[int, FakeDevice] = {}
     self.sent: list[SentPacket] = []
+    # called as hook(device_id, function_id) after every transmitted request (answered or not)
+    self.request_hooks: list[Callable[[int, int], None]] = []
+    self._delayed: list[tuple[float, int, object]] = []  # (due, device_id, data)
 
   def transmit(self, udp, targets) -> None:
     _, receiver, function_id, _ = parse_packet(bytes(udp))
     device_id = HausBusUtils.getDeviceId(receiver)
     self.sent.append(SentPacket(self.clock.monotonic(), device_id, function_id, list(targets)))
+    self._answer(device_id, function_id)
+    for hook in list(self.request_hooks):
+      hook(device_id, function_id)
+
+  def _answer(self, device_id: int, function_id: int) -> None:
     device = self.devices.get(device_id)
     if device is None or device.silent:
       return
     if device.drop.get(function_id, 0) > 0:
       device.drop[function_id] -= 1
       return
-    if function_id == 2:
-      self.emit(device_id, device.module_id)
-    elif function_id == 3:
-      self.emit(device_id, device.remote_objects)
-    elif function_id == 5:
-      self.emit(device_id, device.configuration)
+    data = {2: device.module_id, 3: device.remote_objects, 5: device.configuration}.get(function_id)
+    if data is None:
+      return
+    if device.delay > 0:
+      self._delayed.append((self.clock.monotonic() + device.delay, device_id, data))
+    else:
+      self.emit(device_id, data)
+
+  def deliver_delayed(self) -> None:
+    """Tick hook: emit delayed answers that are due."""
+    now = self.clock.monotonic()
+    due = [d for d in self._delayed if now + EPSILON >= d[0]]
+    self._delayed = [d for d in self._delayed if d not in due]
+    for _, device_id, data in due:
+      self.emit(device_id, data)
 
   def emit(self, device_id: int, data, class_id: int = 0, instance_id: int = 1) -> None:
     sender = HausBusUtils.getObjectId(device_id, class_id, instance_id)
@@ -176,6 +200,7 @@ class BusTestCase(unittest.TestCase):
     set_clock(self.clock)
     self.clock.add_tick_hook(self._pump_send_queue)
     self.net = FakeNetwork(self.clock)
+    self.clock.add_tick_hook(self.net.deliver_delayed)
     transmit_patcher = mock.patch.object(
       BusHandler, "_transmit", lambda bus, udp, targets: self.net.transmit(udp, targets))
     transmit_patcher.start()
