@@ -76,6 +76,8 @@ class SendQueue:
   def put(self, packet: bytearray, debug: str) -> None:
     entry = (current_priority(), next(self._seq), packet, debug, current_on_sent())
     with self._cond:
+      if self._stopping:
+        LOGGER.warning("send queue stopped, packet %s will not be sent", debug)
       heapq.heappush(self._heap, entry)
       self._cond.notify()
 
@@ -110,7 +112,7 @@ class SendQueue:
     # transmit and hook run outside the lock
     try:
       self._transmit(packet)
-    except OSError as err:
+    except Exception as err:  # e.g. OSError, TypeError for a missing target: packet counts as sent
       LOGGER.error("sending %s failed: %s", debug, err, exc_info=True)
     if hook is not None:
       try:
@@ -128,6 +130,8 @@ class SendQueue:
     self._thread.start()
 
   def stop(self, timeout: float = 2.0) -> None:
+    """Stop the send thread. Packets still queued are discarded and their on_sent hooks
+    never fire, so anyone waiting for a hook must also wake up on a timeout."""
     with self._cond:
       self._stopping = True
       self._cond.notify_all()

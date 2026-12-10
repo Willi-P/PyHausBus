@@ -129,6 +129,61 @@ class SendQueueTest(unittest.TestCase):
     self.assertTrue(q.pump())
     self.assertEqual(calls, [0.0, 0.5])
 
+  def test_non_oserror_in_transmit_counts_as_sent(self):
+    calls = []
+
+    def failing(packet):
+      calls.append(packet)
+      if len(calls) == 1:
+        raise TypeError("bad target None")
+
+    q = SendQueue(failing, clock=self.clock, min_interval=0.5)
+    ev = threading.Event()
+    with on_sent(ev.set):
+      q.put(pkt(1), "x")
+    q.put(pkt(2), "y")
+    with self.assertLogs("pyhausbus", "ERROR") as cm:
+      self.assertTrue(q.pump())
+    self.assertTrue(ev.is_set())
+    self.assertTrue(any("bad target None" in m for m in cm.output))
+    self.clock.advance(0.5)
+    self.assertTrue(q.pump())
+    self.assertEqual(calls, [pkt(1), pkt(2)])
+
+  def test_hook_exception_is_logged_and_queue_continues(self):
+    def bad_hook():
+      raise ValueError("hook broke")
+
+    with on_sent(bad_hook):
+      self.q.put(pkt(1), "x")
+    self.q.put(pkt(2), "y")
+    with self.assertLogs("pyhausbus", "ERROR") as cm:
+      self.assertTrue(self.q.pump())
+    self.assertTrue(any("hook broke" in m for m in cm.output))
+    self.clock.advance(0.5)
+    self.assertTrue(self.q.pump())
+    self.assertEqual(self.sent, [pkt(1), pkt(2)])
+
+  def test_put_after_stop_logs_warning(self):
+    self.q.stop()
+    with self.assertLogs("pyhausbus", "WARNING") as cm:
+      self.q.put(pkt(1), "late")
+    self.assertTrue(any("late" in m for m in cm.output))
+
+  def test_stop_with_queued_packets_ends_thread(self):
+    q = SendQueue(lambda p: None, clock=Clock(), min_interval=60.0)  # 2nd packet waits 60 s
+    first = threading.Event()
+    q.start()
+    with on_sent(first.set):
+      q.put(pkt(1), "a")
+    q.put(pkt(2), "b")
+    self.assertTrue(first.wait(1.0))
+    t0 = time.monotonic()
+    q.stop(timeout=2.0)
+    self.assertLess(time.monotonic() - t0, 1.0)
+    self.assertFalse(q._thread.is_alive())
+    self.assertEqual(len(q), 1)
+
   def test_threaded_mode_real_clock(self):
     times = []
     q = SendQueue(lambda p: times.append(time.monotonic()), clock=Clock(), min_interval=0.05)
