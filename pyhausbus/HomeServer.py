@@ -2,12 +2,16 @@ import importlib
 
 from pyhausbus.ABusFeature import ABusFeature
 from pyhausbus.BusHandler import BusHandler
+from pyhausbus.Clock import get_clock
+from pyhausbus.DeviceCache import CachedDevice
+from pyhausbus.DeviceStore import DeviceStore
 from pyhausbus.HausBusUtils import HOMESERVER_DEVICE_ID
 from pyhausbus.HausBusUtils import LOGGER
 import pyhausbus.HausBusUtils as HausBusUtils
 from pyhausbus.IBusDataListener import IBusDataListener
 from pyhausbus.IBusDeviceListener import IBusDeviceListener
 from pyhausbus.ObjectId import ObjectId
+from pyhausbus.Refresher import DeviceRefresher
 from pyhausbus.ResultWorker import ResultWorker
 from pyhausbus.Templates import Templates
 from pyhausbus.de.hausbus.homeassistant.proxy.Controller import Controller
@@ -18,10 +22,6 @@ from pyhausbus.de.hausbus.homeassistant.proxy.controller.data.ModuleId import Mo
 from pyhausbus.de.hausbus.homeassistant.proxy.controller.data.RemoteObjects import  RemoteObjects
 from pyhausbus.de.hausbus.homeassistant.proxy.controller.params.EIndex import EIndex
 import threading
-import queue
-import time
-import logging
-import traceback
 from pyhausbus.de.hausbus.homeassistant.proxy.controller.params.MGroupMask import MGroupMask
 
 _module_cache = {}
@@ -50,27 +50,29 @@ class HomeServer(IBusDataListener):
         # failing). Without this, shutdown() itself raises AttributeError
         # and masks the real OSError/TimeoutError that callers handle.
         self.bushandler = None
-        self.worker = None
-        self.collector = None
         self.device_listeners: list = []
         self._verify_timer = None
+        self._store: DeviceStore | None = None
+        self._refresher: DeviceRefresher | None = None
+        self._receivedSomething = False
 
         try:
             LOGGER.debug("init homeserver")
             Templates.get_instance()
             self.bushandler = BusHandler.getInstance()
             self.bushandler.wait_until_ready()
+            # store and refresher exist before this object is registered as bus
+            # listener, so busDataReceived never sees them half-built
+            self._store = DeviceStore()
+            self._refresher = DeviceRefresher(
+                self._store, get_clock(),
+                on_refreshed=self._on_refreshed,
+                on_exhausted=self._on_exhausted,
+                on_alive=self._on_alive)
+            if BusHandler.autostart_threads:
+                self._refresher.start()
             self.bushandler.addBusEventListener(ResultWorker())
             self.bushandler.addBusEventListener(self)
-            self._receivedSomething = False
-            self.module_ids: dict[int, ModuleId] = {}
-            self.configurations: dict[int, Configuration] = {}
-            self.remote_objects: dict[int, RemoteObjects] = {}
-            self.worker = DeviceWorker(self)
-            self.worker.start()
-            self.collector = DeviceCollector(self.worker, timeout=0.5)
-            self.collector.start()
-            self.known_devices = set()
 
             # Ping senden; Warnung, falls der Bus schweigt (blockiert nicht)
             self.verifyCommunication()
@@ -114,8 +116,20 @@ class HomeServer(IBusDataListener):
             timer.cancel()
             self._verify_timer = None
 
+    def load_cache(self, path: str) -> None:
+        """Merge the cache file into the store (file access: never call in the event loop)."""
+        self._store.load(path)
+
+    def _on_refreshed(self, device_id: int, entry: CachedDevice, generation: int) -> None:
+        LOGGER.debug(f"device {device_id} refreshed (generation {generation})")
+
+    def _on_exhausted(self, device_id: int) -> None:
+        LOGGER.debug(f"device {device_id} exhausted its refresh attempts")
+
+    def _on_alive(self, device_id: int) -> None:
+        LOGGER.debug(f"device {device_id} is alive again")
+
     def searchDevices(self):
-        _receivedSomething = False
         self.bushandler.setDiscoveryActive(True)
         controller = Controller(0)
         groupMask = MGroupMask(0)
@@ -123,13 +137,13 @@ class HomeServer(IBusDataListener):
         groupMask.setGruppe2(True)
         groupMask.setGruppe3(True)
         controller.getModuleId(EIndex.RUNNING, groupMask)
-        time.sleep(1)
+        get_clock().sleep(1)
         groupMask = MGroupMask(0)
         groupMask.setGruppe4(True)
         groupMask.setGruppe5(True)
         groupMask.setGruppe6(True)
         controller.getModuleId(EIndex.RUNNING, groupMask)
-        time.sleep(1)
+        get_clock().sleep(1)
         groupMask = MGroupMask(0)
         groupMask.setGruppe7(True)
         groupMask.setGruppe8(True)
@@ -140,39 +154,24 @@ class HomeServer(IBusDataListener):
 
       LOGGER.debug("shutting down homeserver")
 
-      worker_failed = False
-      collector_failed = False
+      refresher_failed = False
 
       try:
         self._cancel_verify_timer()
-        if self.worker is not None:
-          self.worker.stop()
-          self.worker.join(timeout=10)
-
-          worker_failed = self.worker.is_alive()
-
-        if self.collector is not None:
-          self.collector.stop()
-          self.collector.join(timeout=10)
-
-          collector_failed = self.collector.is_alive()
+        if self._refresher is not None:
+          refresher_failed = not self._refresher.stop()
 
         if self.bushandler is not None:
             self.bushandler.shutdown()
 
       finally:
         self.device_listeners.clear()
-        self.worker = None
-        self.collector = None
         self.bushandler = None
         HomeServer._instance = None
         self._initialized = False
 
-      if worker_failed:
-        raise RuntimeError("DeviceWorker failed to stop")
-
-      if collector_failed:
-        raise RuntimeError("DeviceCollector failed to stop")
+      if refresher_failed:
+        raise RuntimeError("Refresher failed to stop")
 
     def addBusEventListener(self, listener: IBusDataListener):
         self.bushandler.addBusEventListener(listener)
@@ -196,160 +195,62 @@ class HomeServer(IBusDataListener):
         #   return True
         return deviceId in {HOMESERVER_DEVICE_ID, 9999, 12222}
 
-    def get_configuration_from_cache(self, device_id: int) -> Configuration:
+    def get_configuration_from_cache(self, device_id: int) -> Configuration | None:
+        """Pure lookup in the store, never bus traffic."""
+        entry = self._store.get(device_id)
+        return entry.to_configuration() if entry is not None else None
 
-        configuration = self.configurations.get(device_id)
+    def get_module_id_from_cache(self, device_id: int) -> ModuleId | None:
+        """Pure lookup in the store, never bus traffic."""
+        entry = self._store.get(device_id)
+        return entry.to_module_id() if entry is not None else None
 
-        if configuration is None:
-          LOGGER.debug("reading configuration for cache for {device_id}")
-          configuration = Controller.create(device_id, 1).getConfiguration()
+    def get_model(self, device_id: int) -> str | None:
+        entry = self._store.get(device_id)
+        if entry is None:
+            return None
+        templates = Templates.get_instance()
+        templates.wait_until_loaded()
+        firmware_id = entry.to_module_id().getFirmwareId()
+        model = templates.getModuleName(firmware_id, entry.fcke)
 
-        return configuration
-
-    def get_module_id_from_cache(self, device_id: int) -> Configuration:
-
-        module_id = self.module_ids.get(device_id)
-
-        if module_id is None:
-          LOGGER.debug("reading module_id for cache for {device_id}")
-          module_id = Controller.create(device_id, 1).getModuleId()
-
-        return module_id
-
-    def get_model(self, device_id: int) -> str:
-
-        configuration = self.get_configuration_from_cache(device_id)
-        fcke = configuration.getFCKE()
-        # special_type = configuration.getStartupDelay()
-
-        firmware_id = self.get_module_id_from_cache(device_id).getFirmwareId()
-
-        model = Templates.get_instance().getModuleName(firmware_id, fcke)
-
-        LOGGER.debug(f"device_id {device_id} fcke {fcke} firmwareId {firmware_id} is model {model}")
+        LOGGER.debug(f"device_id {device_id} fcke {entry.fcke} firmwareId {firmware_id} is model {model}")
         return model
 
     def busDataReceived(self, busDataMessage):
-        """if a device restarts during runtime, we automatically read moduleId"""
+        """UDP thread: hands answers to the refresher and schedules refreshes.
 
+        Never reads or writes files and never sends.
+        """
         device_id = ObjectId(busDataMessage.getSenderObjectId()).getDeviceId()
 
         if self.is_internal_device(device_id):
           return
 
-        # ignore own messages
-        if not device_id == HOMESERVER_DEVICE_ID:
-          self._receivedSomething = True
+        refresher = self._refresher
+        if refresher is None:
+          return
 
-        if isinstance(busDataMessage.getData(), ModuleId):
-            self.module_ids[device_id] = busDataMessage.getData()
-            self.known_devices.add(device_id)
-            self.collector.add_response(device_id)
-            # LOGGER.debug("auto calling getConfiguration")
-            # Controller(busDataMessage.getSenderObjectId()).getConfiguration()
+        self._receivedSomething = True
 
-        if not device_id in self.known_devices:
-          LOGGER.debug(f"got message from unknown device {device_id}. reading module_id");
-          Controller.create(device_id, 1).getModuleId(EIndex.RUNNING)
+        data = busDataMessage.getData()
+        if isinstance(data, (ModuleId, Configuration, RemoteObjects)):
+            refresher.offer_response(device_id, data)
 
-        if isinstance(busDataMessage.getData(), Configuration):
-            self.configurations[device_id] = busDataMessage.getData()
-            # LOGGER.debug("auto calling getRemoteObjects")
-            # Controller(busDataMessage.getSenderObjectId()).getRemoteObjects()
+        refresher.notify_telegram(device_id, ev_started=isinstance(data, EvStarted))
 
-        if isinstance(busDataMessage.getData(), RemoteObjects):
-            self.remote_objects[device_id] = busDataMessage.getData()
-
-        """ if a device restarts during runtime, we automatically read moduleId"""
-        if isinstance(busDataMessage.getData(), EvStarted):
-            LOGGER.debug("auto calling getModuleId")
-            Controller(busDataMessage.getSenderObjectId()).getModuleId(EIndex.RUNNING)
-
-
-# --- Worker-Thread-Klasse ---
-class DeviceWorker(threading.Thread):
-
-    def __init__(self, homeserver):
-        super().__init__(daemon=True)
-        self.queue = queue.Queue()
-        self.running = True
-        self.homeserver = homeserver
-
-    def run(self):
-        timeout = 3  # Sekunden
-        LOGGER.debug("Worker gestartet.")
-        while self.running:
-            try:
-                # Warte auf neues Device
-                device_id = self.queue.get(timeout=1)
-            except queue.Empty:
-                continue
-
-            try:
-                module_Id = self.homeserver.module_ids[device_id]
-                if module_Id is not None:
-                  start = time.perf_counter()
-                  LOGGER.debug(f"[DeviceWorker {device_id}] Working with module_id {module_Id}")
-                  self.homeserver.configurations[device_id] = None
-                  Controller.create(device_id, 1).getConfiguration()
-
-                  for _ in range(2):
-                      start_time = time.time()
-                      while self.homeserver.configurations.get(device_id) is None:
-                          if not self.running:
-                              # stop() was called: return promptly instead of
-                              # riding out the remaining wait, so join() in
-                              # HomeServer.shutdown() does not time out.
-                              return
-                          if time.time() - start_time > timeout:
-                              LOGGER.debug(f"[DeviceWorker {device_id}] Timeout for configuration")
-                              break
-
-                          time.sleep(0.1)  # kurze Pause, um CPU nicht zu blockieren
-
-                  configuration = self.homeserver.configurations.get(device_id)
-                  if configuration is not None:
-                    LOGGER.debug(f"[DeviceWorker {device_id}] got configuration. reading remoteobjects")
-                    self.homeserver.remote_objects[device_id] = None
-                    Controller.create(device_id, 1).getRemoteObjects()
-
-                    for _ in range(2):
-                        start_time = time.time()
-                        while self.homeserver.remote_objects.get(device_id) is None:
-                          if not self.running:
-                            # stop() was called: return promptly instead of
-                            # riding out the remaining wait, so join() in
-                            # HomeServer.shutdown() does not time out.
-                            return
-                          if time.time() - start_time > timeout:
-                            LOGGER.debug(f"[DeviceWorker {device_id}] Timeout for remote objects")
-                            break
-
-                          time.sleep(0.1)  # kurze Pause, um CPU nicht zu blockieren
-
-                    remote_objects = self.homeserver.remote_objects.get(device_id)
-                    if remote_objects is not None:
-                      instances = self.getHomeassistantChannels(device_id, remote_objects)
-                       
-                      end = time.perf_counter()
-                      LOGGER.debug(f"[DeviceWorker {device_id}] discovery finished after {end - start:.6f} seconds")
-        
-                      for actListener in self.homeserver.device_listeners:
-                        actListener.newDeviceDetected(device_id, self.homeserver.get_model(device_id), module_Id, configuration, instances)
-
-            except Exception as e:
-                logging.error("[DeviceWorker {device_id}] error for %s %s\n%s", e, device_id, traceback.format_exc())
-            finally:
-                self.queue.task_done()
-
-        LOGGER.debug("[DeviceWorker]  finished.")
-
-    def getHomeassistantChannels(self, device_id: int, remoteObjects: RemoteObjects):
-
-        firmware_id = self.homeserver.get_module_id_from_cache(device_id).getFirmwareId()
-        fcke = self.homeserver.get_configuration_from_cache(device_id).getFCKE()
-        instances: list[ABusFeature] = self.getDeviceInstances(device_id, remoteObjects)
+    def getHomeassistantChannels(self, device_id: int, remoteObjects: RemoteObjects) -> list[ABusFeature]:
         templates = Templates.get_instance()
+        templates.wait_until_loaded()
+
+        entry = self._store.get(device_id)
+        if entry is None:
+            LOGGER.debug(f"no complete cache entry for device {device_id}, no channels")
+            return []
+
+        firmware_id = entry.to_module_id().getFirmwareId()
+        fcke = entry.fcke
+        instances: list[ABusFeature] = self.getDeviceInstances(device_id, remoteObjects)
 
         for instance in instances:
             instanceObjectId = ObjectId(instance.getObjectId())
@@ -359,10 +260,10 @@ class DeviceWorker(threading.Thread):
                 instanceObjectId.getClassId(),
                 instanceObjectId.getInstanceId(),
             )
-            
+
             #ungewünschte wegfiltern
             if name in ["LogicalButton 2", "Schalter 210"]:
-              continue;
+              continue
 
             LOGGER.debug(
                 "name for firmwareId %s, fcke: %s, classId %s, instanceId %s is %s",
@@ -374,7 +275,7 @@ class DeviceWorker(threading.Thread):
             )
 
             if name is None:
-				# fixed lookup table
+                # fixed lookup table
                 className = ProxyFactory.getBusClassNameForClass(
                     instanceObjectId.getClassId()
                 ).rsplit(".", 1)[-1]
@@ -385,11 +286,13 @@ class DeviceWorker(threading.Thread):
 
         return instances
 
-    def getDeviceInstances(self, device_id: int, remoteObjects: RemoteObjects):
+    def getDeviceInstances(self, device_id: int, remoteObjects: RemoteObjects) -> list[ABusFeature]:
+        Templates.get_instance().wait_until_loaded()
 
         objectList = remoteObjects.getObjectList()
         result = []
-        for i in range(0, len(objectList), 2):
+        # only complete (instanceId, classId) pairs; a trailing odd byte is ignored
+        for i in range(0, len(objectList) - 1, 2):
             instanceId = objectList[i]
             classId = objectList[i + 1]
             # fixed lookup table
@@ -398,7 +301,7 @@ class DeviceWorker(threading.Thread):
 
             try:
                 class_name = className.rsplit(".", 1)[-1]
-                
+
                 full_module_path = className
 
                 # Modul aus Cache
@@ -418,56 +321,8 @@ class DeviceWorker(threading.Thread):
 
                 obj = cls(objectId)
                 result.append(obj)
-                
+
             except Exception as err:
                 LOGGER.error(err, exc_info=True, stack_info=True)
-                
+
         return result
-
-    def enqueue(self, device_id):
-        LOGGER.debug(f"added {device_id} to queue")
-        self.queue.put(device_id)
-
-    def stop(self):
-        LOGGER.debug("stopping worker")
-        self.running = False
-
-
-# --- Collector, der Geraeteantworten einsammelt ---
-class DeviceCollector(threading.Thread):
-
-    def __init__(self, worker, timeout=0.5):
-        super().__init__(daemon=True)
-        self.worker = worker
-        self.timeout = timeout
-        self.responses = set()
-        self.last_added = 0
-        self.lock = threading.Lock()
-        self.running = True
-
-    def add_response(self, device_id):
-        with self.lock:
-            self.responses.add(device_id)
-            self.last_added = time.time()
-            # Debug
-            LOGGER.debug(f"[DeviceCollector] got response from {device_id}")
-
-    def run(self):
-        LOGGER.debug("[DeviceCollector] started.")
-        while self.running:
-            time.sleep(0.1)
-            with self.lock:
-                # Wenn laenger als timeout keine neue Antwort kam
-                if self.responses and (time.time() - self.last_added > self.timeout):
-                    devices = list(self.responses)
-                    self.responses.clear()
-                else:
-                    devices = []
-            # Ausserhalb des Locks abarbeiten
-            for dev in devices:
-                LOGGER.debug(f"[DeviceCollector] providing {dev} to worker.")
-                self.worker.enqueue(dev)
-        LOGGER.debug("[DeviceCollector] finished")
-
-    def stop(self):
-        self.running = False
