@@ -214,6 +214,82 @@ class DeliveryTest(BusTestCase):
     hs._refresher.run_pending()
     self.assertEqual(new.events, [("new", 1)])
 
+  def test_replay_to_removed_listener_does_not_block_successor(self):
+    # review C1: old's jobs run after the reload; they must neither deliver nor mark
+    hs = self.server()
+    self.load_file(hs, [1, 2])
+    old = self.listener(hs)
+    hs.addBusDeviceListener(old)
+    hs.replay_known_devices(old, None)
+    hs.removeBusDeviceListener(old)
+    new = self.listener(hs)
+    hs.addBusDeviceListener(new)
+    hs.replay_known_devices(new, None)
+    hs._refresher.run_pending()
+    self.assertEqual(old.events, [])
+    self.assertEqual(sorted(new.events), [("new", 1), ("new", 2)])
+
+  def test_device_read_before_reload_reaches_new_listener(self):
+    # review C1 variant: a device read in this run is delivered to the successor
+    hs = self.server()
+    self.load_file(hs, [1])
+    self.add_device(3)
+    self.telegram(3)
+    hs._refresher.run_pending()
+    old = self.listener(hs)
+    hs.addBusDeviceListener(old)
+    hs.replay_known_devices(old, None)
+    hs.removeBusDeviceListener(old)
+    new = self.listener(hs)
+    hs.addBusDeviceListener(new)
+    hs.replay_known_devices(new, None)
+    hs._refresher.run_pending()
+    self.assertEqual(old.events, [])
+    self.assertEqual(new.events, [("new", 3), ("refreshed", 3), ("new", 1)])
+    self.flush()
+    self.assertEqual(self.net.requests_for(3), [2, 5, 3])
+
+  def test_replay_job_skipped_when_listener_removed(self):
+    hs = self.server()
+    self.load_file(hs, [1, 2])
+    l = self.listener(hs)
+    hs.addBusDeviceListener(l)
+    hs.replay_known_devices(l, set())
+    hs.removeBusDeviceListener(l)
+    hs._refresher.run_pending()
+    self.assertEqual(l.events, [])
+    self.assertEqual(set(load_cache_file(self.cache_path)), {1, 2})  # nothing discarded
+
+  def test_replay_with_empty_allowed_set_discards_all_file_entries(self):
+    # set() is not "no filter": every file entry goes, devices learned in this run stay
+    hs = self.server()
+    self.load_file(hs, [1, 2])
+    self.add_device(3)
+    self.telegram(3)
+    hs._refresher.run_pending()
+    l = self.listener(hs)
+    hs.addBusDeviceListener(l)
+    hs.replay_known_devices(l, set())
+    hs._refresher.run_pending()
+    self.assertEqual(self.new_ids(l), [3])
+    self.assertIsNone(hs._store.get(1))
+    self.assertIsNone(hs._store.get(2))
+    self.assertEqual(set(load_cache_file(self.cache_path)), {3})
+
+  def test_removing_unknown_listener_keeps_delivered_state(self):
+    hs = self.server()
+    self.load_file(hs, [1])
+    l = self.listener(hs)
+    hs.addBusDeviceListener(l)
+    hs.replay_known_devices(l, None)
+    hs._refresher.run_pending()
+    epoch = hs._listener_epoch
+    hs.removeBusDeviceListener(self.listener(hs))
+    self.assertEqual(hs._listener_epoch, epoch)
+    hs.replay_known_devices(l, None)
+    hs._refresher.run_pending()
+    self.assertEqual(l.events, [("new", 1)])
+
   def test_listener_returning_false_is_not_marked_delivered(self):
     hs = self.server()
     self.load_file(hs, [1])
