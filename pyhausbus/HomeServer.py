@@ -53,6 +53,7 @@ class HomeServer(IBusDataListener):
         self.worker = None
         self.collector = None
         self.device_listeners: list = []
+        self._verify_timer = None
 
         try:
             LOGGER.debug("init homeserver")
@@ -71,7 +72,7 @@ class HomeServer(IBusDataListener):
             self.collector.start()
             self.known_devices = set()
 
-            # Sende-/Empfangsbereitschaft aktiv verifizieren
+            # Ping senden; Warnung, falls der Bus schweigt (blockiert nicht)
             self.verifyCommunication()
         except Exception:
             try:
@@ -84,26 +85,35 @@ class HomeServer(IBusDataListener):
         self._initialized = True
 
     def verifyCommunication(self, timeout: float = 10.0) -> None:
-        """Verify outbound and inbound network communication by sending a ping."""
-        try:
-            self._receivedSomething = False
-            if self.bushandler:
-                self.bushandler.setDiscoveryActive(True)
-            
-            controller = Controller(0)
-            controller.ping()
+        """Send a ping and return immediately.
 
-            start_time = time.monotonic()
-            while not self._receivedSomething:
-                if time.monotonic() - start_time >= timeout:
-                    raise TimeoutError(
-                        f"No response received on Hausbus network within {timeout} seconds"
-                    )
-                time.sleep(0.05)
-        finally:
-            if self.bushandler:
-                self.bushandler.setDiscoveryActive(False)
-        
+        If nothing has been received from the bus after `timeout` seconds, a
+        warning is logged (daemon timer, cancelled in shutdown()).
+        """
+        self._cancel_verify_timer()
+        self._receivedSomething = False
+        Controller(0).ping()
+
+        timer = threading.Timer(timeout, self._warn_if_silent, args=(timeout,))
+        timer.daemon = True
+        self._verify_timer = timer
+        timer.start()
+
+    def _warn_if_silent(self, timeout: float) -> None:
+        if not self._receivedSomething:
+            LOGGER.warning(
+                "No response received on the Hausbus network within %s seconds. "
+                "If running in a container, make sure it uses 'network_mode: host' "
+                "and that UDP port 5855 is reachable.",
+                timeout,
+            )
+
+    def _cancel_verify_timer(self) -> None:
+        timer = getattr(self, "_verify_timer", None)
+        if timer is not None:
+            timer.cancel()
+            self._verify_timer = None
+
     def searchDevices(self):
         _receivedSomething = False
         self.bushandler.setDiscoveryActive(True)
@@ -134,6 +144,7 @@ class HomeServer(IBusDataListener):
       collector_failed = False
 
       try:
+        self._cancel_verify_timer()
         if self.worker is not None:
           self.worker.stop()
           self.worker.join(timeout=10)
@@ -174,7 +185,8 @@ class HomeServer(IBusDataListener):
           self.device_listeners.append(listener)
 
     def removeBusDeviceListener(self, listener: IBusDeviceListener):
-        self.device_listeners.remove(listener)
+        if listener in self.device_listeners:
+          self.device_listeners.remove(listener)
 
     def is_any_device_found(self) -> bool:
         return self._receivedSomething

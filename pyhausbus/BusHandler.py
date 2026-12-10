@@ -211,7 +211,7 @@ class BusHandler:
       if (not corrupted):
         newMessage = BusDataMessage(senderObjectId, receiverObjectId, newObject)
         LOGGER.debug("got: " + str(newObject) + " from " + str(senderObjectId) + " to " + str(receiverObjectId))
-        for actListener in self.listeners:
+        for actListener in list(self.listeners):
           actListener.busDataReceived(newMessage)
     except (Exception, RuntimeError, TypeError, NameError, OSError) as err:
         LOGGER.error(err, exc_info=True, stack_info=True)
@@ -250,4 +250,5 @@ class BusHandler:
       self.listeners.append(listener)
 
   def removeBusEventListener(self, listener:IBusDataListener):
-    self.listeners.remove(listener)
+    if listener in self.listeners:
+      self.listeners.remove(listener)
