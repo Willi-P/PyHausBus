@@ -24,6 +24,8 @@ from pyhausbus.de.hausbus.homeassistant.proxy.controller.params.ESlotType import
 from pyhausbus.de.hausbus.homeassistant.proxy.controller.params.MLogicalButtonMask import MLogicalButtonMask
 
 TICK = 0.1
+FLUSH_STEP = 0.5
+FLUSH_LIMIT = 600.0
 
 
 class FakeClock(Clock):
@@ -172,6 +174,7 @@ class BusTestCase(unittest.TestCase):
 
     self.clock = FakeClock()
     set_clock(self.clock)
+    self.clock.add_tick_hook(self._pump_send_queue)
     self.net = FakeNetwork(self.clock)
     transmit_patcher = mock.patch.object(
       BusHandler, "_transmit", lambda bus, udp, targets: self.net.transmit(udp, targets))
@@ -181,8 +184,25 @@ class BusTestCase(unittest.TestCase):
     self.assertTrue(Templates.get_instance().wait_until_loaded())
     RecordingListener.instances.clear()
 
+  @staticmethod
+  def _pump_send_queue() -> None:
+    bus = BusHandler._singleInstance  # never create the singleton from a clock tick
+    if bus is not None:
+      bus._send_queue.pump()
+
+  @staticmethod
+  def _pending_sends() -> int:
+    bus = BusHandler._singleInstance
+    return len(bus._send_queue) if bus is not None else 0
+
   def flush(self) -> None:
+    """Run the tick hooks, then advance in 0.5 s steps until the send queue is empty."""
     self.clock.run_hooks()
+    start = self.clock.monotonic()
+    while self._pending_sends():
+      if self.clock.monotonic() - start >= FLUSH_LIMIT:
+        self.fail(f"send queue not empty after {FLUSH_LIMIT} s simulated")
+      self.clock.sleep(FLUSH_STEP)
 
   def tearDown(self):
     try:

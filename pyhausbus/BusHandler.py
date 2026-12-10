@@ -9,6 +9,7 @@ from pyhausbus.BusDataMessage import BusDataMessage
 from pyhausbus.HausBusUtils import *
 import pyhausbus.HausBusUtils as HausBusUtils
 from pyhausbus.IBusDataListener import IBusDataListener
+from pyhausbus.SendQueue import SendQueue, priority
 from pyhausbus.UdpReceiveWorker import UdpReceiveWorker
 from pyhausbus.de.hausbus.homeassistant.proxy import ProxyFactory
 from ipaddress import IPv4Network, IPv4Address
@@ -39,6 +40,7 @@ class BusHandler:
   broadcastIp: str | None = None
   _discoveryActive: bool = False
   autostart_threads: bool = True
+  priority = staticmethod(priority)
 
   @staticmethod
   def getInstance():
@@ -52,9 +54,11 @@ class BusHandler:
       
       self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
       self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+      self._send_queue = SendQueue(self._send_now)
       if BusHandler.autostart_threads:
         self._receive_worker = UdpReceiveWorker(self.busDataReceived)
         self._receive_worker.startWorker()
+        self._send_queue.start()
       else:
         self._receive_worker = _NoWorker()
       self._getBroadcastIp()
@@ -63,7 +67,7 @@ class BusHandler:
     self._receive_worker.wait_until_ready(timeout)
     
   def shutdown(self):
-    """Stop the receive worker, close the send socket, clear listeners.
+    """Stop the receive worker and send thread, close the send socket, clear listeners.
 
     Resets the singleton so a later BusHandler.getInstance() call builds
     a fresh instance (new socket, new receive worker) instead of reusing
@@ -72,6 +76,7 @@ class BusHandler:
     LOGGER.debug("shutting down BusHandler")
     if self._receive_worker is not None:
       self._receive_worker.stop()
+    self._send_queue.stop()
     if self.sock is not None:
       try:
         self.sock.close()
@@ -217,18 +222,18 @@ class BusHandler:
         LOGGER.error(err, exc_info=True, stack_info=True)
 
   def sendData(self, data:bytearray, debug:str):
-
+    """Enqueue the packet (priority and sent hook from the caller's context) and return at once."""
     udpData:bytearray = self.prepareForUDP(data)
-
-    targets = (
-        self.broadcastIps
-        if self._discoveryActive
-        else [self.broadcastIp]
-    )
-
     LOGGER.debug(UdpReceiveWorker.UDP_GATEWAY + " COMMAND OUT " + debug)
-    LOGGER.debug(UdpReceiveWorker.UDP_GATEWAY + " DATA OUT " + HausBusUtils.formatBytes(udpData)+" // "+str(targets))
+    self._send_queue.put(udpData, debug)
 
+  def _current_targets(self) -> list[str]:
+    """Destination addresses, decided when the packet actually leaves the queue."""
+    return self.broadcastIps if self._discoveryActive else [self.broadcastIp]
+
+  def _send_now(self, udpData:bytearray) -> None:
+    targets = self._current_targets()
+    LOGGER.debug(UdpReceiveWorker.UDP_GATEWAY + " DATA OUT " + HausBusUtils.formatBytes(udpData)+" // "+str(targets))
     self._transmit(udpData, targets)
 
   def _transmit(self, udpData:bytearray, targets:list[str]) -> None:
