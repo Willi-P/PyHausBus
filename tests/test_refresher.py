@@ -1,5 +1,6 @@
 import threading
 import time
+from unittest import mock
 
 import pyhausbus.HausBusUtils as HausBusUtils
 from pyhausbus.BusHandler import BusHandler
@@ -239,6 +240,47 @@ class RefresherTest(BusTestCase):
     self.assertEqual(self.net.requests_for(0x10), [2, 5, 3, 2, 5, 3])
     self.assertEqual([d for d, _, _ in self.refreshed], [0x10, 0x10])
     self.assertEqual(self.r.state_of(0x10), RefreshState.IDLE)
+
+  def test_failed_rerun_keeps_read_ok_false(self):
+    # T5 m4: a commit with an EvStarted rerun pending does not count as read in this run
+    device = make_device(0x10, [(1, 19)])
+    self.net.devices[0x10] = device
+    fired = []
+
+    def hook(device_id, function_id):
+      if device_id == 0x10 and function_id == 3 and not fired:
+        fired.append(True)  # the RemoteObjects answer is already out: first read succeeds
+        self.net.emit(0x10, EvStarted(EReason.PowerOn))
+        device.silent = True
+
+    self.net.request_hooks.append(hook)
+    self.r.request_refresh([0x10])
+    with self.assertLogs("pyhausbus", "WARNING"):
+      self.r.run_pending()
+      for _ in range(4):
+        self.clock.advance(30)
+        self.r.run_pending()
+    self.assertEqual(self.r.state_of(0x10), RefreshState.EXHAUSTED)
+    self.assertIsNotNone(self.store.get(0x10))
+    self.assertFalse(self.r.is_read_ok(0x10))
+    device.silent = False
+    self.r.rearm_all()
+    self.r.request_refresh([0x10])
+    self.r.run_pending()
+    self.assertTrue(self.r.is_read_ok(0x10))
+    self.assertEqual(self.net.requests_for(0x10)[-3:], [2, 5, 3])
+
+  def test_commit_exception_counts_as_failed_attempt(self):
+    # T5 m1: an exception from commit/from_parts must not leave the device RUNNING
+    self.net.devices[0x10] = make_device(0x10, [(1, 19)])
+    with mock.patch.object(self.store, "commit", side_effect=RuntimeError("boom")):
+      with self.assertLogs("pyhausbus", "ERROR"):
+        self.r.request_refresh([0x10])
+        self.r.run_pending()
+    self.assertEqual(self.r.state_of(0x10), RefreshState.WAITING)
+    self.assertEqual(self.r.attempts_of(0x10), 1)
+    self.assertFalse(self.r.is_read_ok(0x10))
+    self.assertEqual(self.refreshed, [])
 
   def test_no_second_refresh_on_further_telegrams(self):
     self.net.devices[0x10] = make_device(0x10, [(1, 19)])

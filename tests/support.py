@@ -292,11 +292,11 @@ class RecordingListener(IBusDeviceListener):
       self.on_new(device_id)
     return self.result
 
-  def deviceRefreshed(self, device_id, *args, **kwargs):
+  def deviceRefreshed(self, device_id):
     self._check_unlocked()
     self.events.append(("refreshed", device_id))
 
-  def deviceAvailabilityChanged(self, device_id, available, *args, **kwargs):
+  def deviceAvailabilityChanged(self, device_id, available):
     self._check_unlocked()
     self.events.append(("avail", device_id, available))
 

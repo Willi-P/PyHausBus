@@ -293,15 +293,23 @@ class DeviceRefresher:
       self._failed(device_id, dev)
 
   def _succeeded(self, device_id: int, dev: _Device, generation: int, answers) -> None:
-    entry = CachedDevice.from_parts(device_id, *answers, self._get_clock().wall_time())
-    committed = self._store.commit(entry, generation)
+    try:
+      entry = CachedDevice.from_parts(device_id, *answers, self._get_clock().wall_time())
+      committed = self._store.commit(entry, generation)
+    except Exception:
+      # never leave the device RUNNING: an unusable answer counts as a failed attempt
+      LOGGER.exception("storing the refresh of device %s failed", device_id)
+      self._failed(device_id, dev)
+      return
     with self._lock:
       if self._devices.get(device_id) is not dev:
         return  # reset while committing
       dev.state = RefreshState.IDLE
       alive = False
       if committed:
-        dev.read_ok = True
+        # with an EvStarted rerun pending the device is not read in this run until the
+        # rerun succeeds; if the rerun fails for good, the next trigger reads it again
+        dev.read_ok = not dev.rerun
         dev.attempts = 0
         alive = dev.unavailable_reported
         dev.unavailable_reported = False

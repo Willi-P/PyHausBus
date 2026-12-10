@@ -1,4 +1,5 @@
 import importlib
+from typing import Iterable
 
 from pyhausbus.ABusFeature import ABusFeature
 from pyhausbus.BusHandler import BusHandler
@@ -55,6 +56,10 @@ class HomeServer(IBusDataListener):
         self._store: DeviceStore | None = None
         self._refresher: DeviceRefresher | None = None
         self._receivedSomething = False
+        # delivery bookkeeping (refresher thread, listener (de)registration, forget_device)
+        self._delivery_lock = threading.Lock()
+        self._delivered: set[int] = set()
+        self._listener_epoch = 0
 
         try:
             LOGGER.debug("init homeserver")
@@ -120,16 +125,105 @@ class HomeServer(IBusDataListener):
         """Merge the cache file into the store (file access: never call in the event loop)."""
         self._store.load(path)
 
-    def _on_refreshed(self, device_id: int, entry: CachedDevice, generation: int) -> None:
-        LOGGER.debug(f"device {device_id} refreshed (generation {generation})")
+    # --- delivery (refresher thread only, never under a lock) -------------------------------
 
+    def _deliver(self, device_id: int, entry: CachedDevice, generation: int, refreshed: bool,
+                 targets: list[IBusDeviceListener]) -> None:
+        if self._store.generation(device_id) != generation:
+            return  # forgotten since the entry was read
+        if not targets:
+            return  # stays undelivered until a listener registers
+        with self._delivery_lock:
+            epoch = self._listener_epoch
+        model = self.get_model(device_id)
+        channels = self.getHomeassistantChannels(device_id, entry.to_remote_objects())
+        if self._store.generation(device_id) != generation:
+            return
+        module_id = entry.to_module_id()
+        configuration = entry.to_configuration()
+        accepted = True
+        for listener in targets:
+            try:
+                result = listener.newDeviceDetected(device_id, model, module_id, configuration, channels)
+            except Exception:
+                LOGGER.exception(f"newDeviceDetected of device {device_id} failed")
+                result = False
+            if result is False:
+                accepted = False
+        with self._delivery_lock:
+            delivered = (accepted and epoch == self._listener_epoch
+                         and self._store.generation(device_id) == generation)
+            if delivered:
+                self._delivered.add(device_id)
+        if delivered and refreshed:
+            for listener in targets:
+                try:
+                    listener.deviceRefreshed(device_id)
+                except Exception:
+                    LOGGER.exception(f"deviceRefreshed of device {device_id} failed")
+
+    def _report_availability(self, device_id: int, available: bool) -> None:
+        for listener in list(self.device_listeners):
+            try:
+                listener.deviceAvailabilityChanged(device_id, available)
+            except Exception:
+                LOGGER.exception(f"deviceAvailabilityChanged of device {device_id} failed")
+
+    def _on_refreshed(self, device_id: int, entry: CachedDevice, generation: int) -> None:
+        # always deliver, even if delivered before (newDeviceDetected is idempotent)
+        self._deliver(device_id, entry, generation, refreshed=True,
+                      targets=list(self.device_listeners))
+
+    # The refresher calls on_exhausted/on_alive on its own thread outside its locks (on_alive
+    # right before on_refreshed after a successful refresh), so they report directly: a job
+    # would run after the delivery and break the order "available, then delivered" (R1).
     def _on_exhausted(self, device_id: int) -> None:
-        LOGGER.debug(f"device {device_id} exhausted its refresh attempts")
+        self._report_availability(device_id, False)
 
     def _on_alive(self, device_id: int) -> None:
-        LOGGER.debug(f"device {device_id} is alive again")
+        self._report_availability(device_id, True)
+
+    def _deliver_snapshot(self, listener: IBusDeviceListener, refreshed: bool, wanted) -> None:
+        for device_id, entry in sorted(self._store.snapshot().items()):
+            with self._delivery_lock:
+                if device_id in self._delivered:
+                    continue
+            if not wanted(device_id):
+                continue
+            generation = self._store.generation(device_id)
+            if self._store.get(device_id) is not entry:
+                continue  # replaced or forgotten meanwhile
+            self._deliver(device_id, entry, generation, refreshed, [listener])
+
+    def replay_known_devices(self, listener: IBusDeviceListener, allowed_ids: set[int] | None) -> None:
+        """Deliver all devices with a complete entry to listener (urgent refresher job, no
+        packets, no deviceRefreshed). File entries not in allowed_ids are discarded first
+        (None: no filter); devices learned in this run are never discarded."""
+
+        def job():
+            if allowed_ids is not None:
+                stale = [i for i in self._store.snapshot()
+                         if i not in allowed_ids and self._store.is_from_file(i)]
+                if stale:
+                    LOGGER.debug(f"discarding cached devices without registry entry: {stale}")
+                    self._store.discard(stale)
+            self._deliver_snapshot(listener, refreshed=False, wanted=lambda i: True)
+
+        self._refresher.submit(job)
+
+    def refresh_devices(self, device_ids: Iterable[int]) -> None:
+        """Schedule a refresh for every device not yet read in this run (staggered)."""
+        self._refresher.request_refresh(device_ids)
+
+    def forget_device(self, device_id: int) -> None:
+        """Remove the device from store, cache file and refresher (file access: executor)."""
+        self._store.forget(device_id)  # bumps the generation first
+        with self._delivery_lock:
+            self._delivered.discard(device_id)
+        self._refresher.reset_device(device_id)
 
     def searchDevices(self):
+        self._refresher.rearm_all()  # manual action
         self.bushandler.setDiscoveryActive(True)
         controller = Controller(0)
         groupMask = MGroupMask(0)
@@ -182,10 +276,24 @@ class HomeServer(IBusDataListener):
     def addBusDeviceListener(self, listener: IBusDeviceListener):
         if not listener in self.device_listeners:
           self.device_listeners.append(listener)
+        refresher = self._refresher
+
+        def job():
+          # devices read in this run before any listener was there: deliver without re-reading
+          if listener not in self.device_listeners:
+            return  # removed again before the job ran
+          self._deliver_snapshot(
+              listener, refreshed=True,
+              wanted=lambda i: refresher.is_read_ok(i) and not self._store.is_from_file(i))
+
+        refresher.submit(job)
 
     def removeBusDeviceListener(self, listener: IBusDeviceListener):
         if listener in self.device_listeners:
           self.device_listeners.remove(listener)
+        with self._delivery_lock:
+          self._listener_epoch += 1
+          self._delivered.clear()
 
     def is_any_device_found(self) -> bool:
         return self._receivedSomething
