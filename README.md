@@ -24,7 +24,7 @@ server.forget_device(device_id)                      # drop from store, cache fi
 
 ### IBusDeviceListener
 
-- `newDeviceDetected(device_id, model_type, module_id, configuration, channels)`: idempotent; called on replay and after every successful refresh. Return `False` to signal "not delivered" (the device is offered again later).
+- `newDeviceDetected(device_id, model_type, module_id, configuration, channels)`: idempotent; called on replay and after every successful refresh. Return `False` to signal "not delivered" (the device is offered again on the next refresh or listener registration; a failed delivery after a refresh is not retried until `EvStarted`, reload, forget or restart).
 - `deviceRefreshed(device_id)`: the device was read from the bus in this run (follows `newDeviceDetected`).
 - `deviceAvailabilityChanged(device_id, available)`: `False` when all refresh attempts are exhausted, `True` when the device is heard again or refreshed successfully after exhaustion.
 

@@ -6,7 +6,7 @@ from pyhausbus.BusHandler import BusHandler
 from pyhausbus.Clock import get_clock
 from pyhausbus.DeviceCache import CachedDevice
 from pyhausbus.DeviceStore import DeviceStore
-from pyhausbus.HausBusUtils import HOMESERVER_DEVICE_ID, INTERNAL_DEVICE_IDS
+from pyhausbus.HausBusUtils import INTERNAL_DEVICE_IDS
 from pyhausbus.HausBusUtils import LOGGER
 import pyhausbus.HausBusUtils as HausBusUtils
 from pyhausbus.IBusDataListener import IBusDataListener
