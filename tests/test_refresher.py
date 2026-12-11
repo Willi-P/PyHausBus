@@ -201,6 +201,18 @@ class RefresherTest(BusTestCase):
     self.assertEqual(self.r.state_of(0x20), RefreshState.SCHEDULED)
     self.assertEqual(self.r.attempts_of(0x20), 0)
 
+  def test_unavailable_ids_follow_exhausted_and_alive(self):
+    self.net.devices[0x20] = make_device(0x20, [(1, 19)])
+    self.net.devices[0x20].silent = True
+    self.assertEqual(self.r.unavailable_ids(), frozenset())
+    self.exhaust(0x20)
+    self.assertEqual(self.r.unavailable_ids(), frozenset({0x20}))
+    self.net.devices[0x20].silent = False
+    self.r.rearm_all()
+    self.r.request_refresh([0x20])
+    self.r.run_pending()
+    self.assertEqual(self.r.unavailable_ids(), frozenset())
+
   def test_ev_started_forces_refresh_even_when_exhausted(self):
     self.net.devices[0x20] = make_device(0x20, [(1, 19)])
     self.net.devices[0x20].silent = True

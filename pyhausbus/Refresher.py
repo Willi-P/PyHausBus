@@ -192,6 +192,11 @@ class DeviceRefresher:
       dev = self._devices.get(device_id)
       return dev.state if dev is not None else RefreshState.IDLE
 
+  def unavailable_ids(self) -> frozenset[int]:
+    """Devices reported unavailable (on_exhausted fired, on_alive not yet); no callbacks."""
+    with self._lock:
+      return frozenset(i for i, dev in self._devices.items() if dev.unavailable_reported)
+
   def attempts_of(self, device_id: int) -> int:
     with self._lock:
       dev = self._devices.get(device_id)

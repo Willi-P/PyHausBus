@@ -241,6 +241,10 @@ class HomeServer(IBusDataListener):
         """Schedule a refresh for every device not yet read in this run (staggered)."""
         self._refresher.request_refresh(device_ids)
 
+    def unavailable_device_ids(self) -> frozenset[int]:
+        """Device ids currently reported unavailable to the listeners (read-only snapshot)."""
+        return self._refresher.unavailable_ids()
+
     def forget_device(self, device_id: int) -> None:
         """Remove the device from store, cache file and refresher (file access: executor)."""
         self._store.forget(device_id)  # bumps the generation first
