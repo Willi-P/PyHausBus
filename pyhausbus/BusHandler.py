@@ -37,9 +37,9 @@ class BusHandler:
   listeners = []
   _module_cache = {}
   _receive_worker = None
-  broadcastIp: str | None = None
-  _broadcast_fixed: bool = False
-  _broadcast_learned: bool = False
+  _fixed_ip: str | None = None
+  _learned_ip: str | None = None
+  _warned_no_target: bool = False
   autostart_threads: bool = True
   priority = staticmethod(priority)
 
@@ -96,14 +96,23 @@ class BusHandler:
     self._module_cache[module_name] = module
     return module
 
+  @property
+  def broadcastIp(self) -> str | None:
+    """Fixed address if set, else the learned one (compatibility view)."""
+    return self._fixed_ip or self._learned_ip
+
+  @broadcastIp.setter
+  def broadcastIp(self, ip: str) -> None:
+    self.setBroadcastIp(ip)
+
   def setBroadcastIp(self, fixedBroadcastIp: str) -> None:
-    """Set a fixed broadcast address; it is never overwritten by learning."""
+    """Set a fixed broadcast address. It lives in its own attribute, so learning
+    (receive thread) can never overwrite it, not even in a race."""
     LOGGER.debug(f"new fixed broadcastIp = {fixedBroadcastIp}")
-    self.broadcastIp = fixedBroadcastIp
-    self._broadcast_fixed = True
+    self._fixed_ip = fixedBroadcastIp
 
   def has_send_targets(self) -> bool:
-    return self._broadcast_fixed or bool(self.broadcastIps)
+    return bool(self._fixed_ip) or bool(self.broadcastIps)
 
   def _getBroadcastIp(self):
     """Collect broadcast addresses of all local interfaces."""
@@ -163,7 +172,7 @@ class BusHandler:
 
   def _learn_broadcast(self, senderObjectId, sender_ip) -> None:
     """Learn the broadcast address of the network a foreign device answered from."""
-    if self._broadcast_fixed or not sender_ip or sender_ip in self.localIps:
+    if self._fixed_ip or not sender_ip or sender_ip in self.localIps:
       return
     if getDeviceId(senderObjectId) in INTERNAL_DEVICE_IDS:
       return
@@ -175,10 +184,11 @@ class BusHandler:
     for target in self.broadcastTargets:
       if sender_address in target["network"]:
         broadcast = target["broadcast"]
-        if not self._broadcast_learned or broadcast != self.broadcastIp:
-          LOGGER.debug("broadcastIp learned: %s (was %s)", broadcast, self.broadcastIp)
-        self.broadcastIp = broadcast
-        self._broadcast_learned = True
+        if self._learned_ip is None:
+          LOGGER.debug("broadcastIp learned: %s", broadcast)
+        elif broadcast != self._learned_ip:
+          LOGGER.info("broadcastIp changed from %s to %s", self._learned_ip, broadcast)
+        self._learned_ip = broadcast
         return
 
   def busDataReceived(self, senderObjectId, receiverObjectId, functionId, functionData, gateway, corrupted:bool, sender_ip=None):
@@ -228,13 +238,25 @@ class BusHandler:
     self._send_queue.put(udpData, debug)
 
   def _current_targets(self) -> list[str]:
-    """Destination addresses, decided when the packet actually leaves the queue."""
-    if self._broadcast_fixed or self._broadcast_learned:
-      return [self.broadcastIp]
+    """Destination addresses, decided when the packet actually leaves the queue.
+
+    Order: fixed address, learned address, all interface broadcasts. Once an
+    address is learned, everything (searchDevices included) goes only to that network.
+    """
+    fixed, learned = self._fixed_ip, self._learned_ip
+    if fixed:
+      return [fixed]
+    if learned:
+      return [learned]
     return list(self.broadcastIps)
 
   def _send_now(self, udpData:bytearray) -> None:
     targets = self._current_targets()
+    if not targets:
+      if not self._warned_no_target:
+        self._warned_no_target = True
+        LOGGER.warning("no broadcast target available, dropping outgoing telegrams")
+      return
     LOGGER.debug(UdpReceiveWorker.UDP_GATEWAY + " DATA OUT " + HausBusUtils.formatBytes(udpData)+" // "+str(targets))
     self._transmit(udpData, targets)
 

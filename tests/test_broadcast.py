@@ -65,3 +65,47 @@ class BroadcastTest(BusTestCase):
       BusHandler.getInstance().setBroadcastIp("172.30.0.255")
       HomeServer()
     self.assertEqual(BusHandler.getInstance()._current_targets(), ["172.30.0.255"])
+
+  def test_race_fixed_ip_wins_over_learning(self):
+    bus = self._bus()
+    original = bus_module.getDeviceId
+
+    def set_fixed_after_check(device_id):  # runs inside learning, after the fixed check
+      bus.setBroadcastIp("172.30.0.255")
+      return original(device_id)
+
+    with mock.patch.object(bus_module, "getDeviceId", set_fixed_after_check):
+      bus._learn_broadcast(getObjectId(0x10, 0, 1), "10.0.0.77")
+    self.assertEqual(bus._current_targets(), ["172.30.0.255"])
+
+  def test_foreign_network_leaves_targets_unchanged(self):
+    bus = self._bus()
+    self._telegram(bus, "8.8.8.8")
+    self.assertEqual(bus._current_targets(), ["192.168.1.255", "10.0.0.255"])
+
+  def test_switching_learned_network(self):
+    bus = self._bus()
+    self._telegram(bus, "10.0.0.77")
+    with self.assertLogs("pyhausbus", "INFO"):
+      self._telegram(bus, "192.168.1.50")
+    self.assertEqual(bus._current_targets(), ["192.168.1.255"])
+
+  def test_shutdown_after_oserror_allows_retry(self):
+    self._use_interfaces({"lo": []})
+    with self.assertLogs("pyhausbus", "ERROR"), self.assertRaises(OSError):
+      HomeServer()
+    self.assertIsNone(BusHandler._singleInstance)
+    self._use_interfaces(TWO_INTERFACES)
+    HomeServer()
+    self.assertEqual(BusHandler.getInstance()._current_targets(), ["192.168.1.255", "10.0.0.255"])
+
+  def test_send_without_target_warns_once(self):
+    self._use_interfaces({"lo": []})
+    with self.assertLogs("pyhausbus", "ERROR"):
+      bus = BusHandler.getInstance()
+    with mock.patch.object(BusHandler, "_transmit") as transmit, \
+        self.assertLogs("pyhausbus", "WARNING") as cm:
+      bus._send_now(bytearray(b"x"))
+      bus._send_now(bytearray(b"x"))
+    transmit.assert_not_called()
+    self.assertEqual(len([m for m in cm.output if "no broadcast target" in m]), 1)
