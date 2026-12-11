@@ -16,9 +16,9 @@ server.refresh_devices(ids)                          # staggered read of devices
 server.forget_device(device_id)                      # drop from store, cache file and refresher (file access)
 ```
 
-- `load_cache(path)`: merges the cache file (JSON, `version` 1, written atomically) into the store; a broken file is ignored. The path is also where later refreshes are saved.
+- `load_cache(path)`: merges the cache file (JSON, `version` 1, written atomically) into the store; a broken file is ignored and later replaced by the current store when it is next saved. The path is also where later refreshes are saved.
 - `replay_known_devices(listener, allowed_ids)`: delivers every device with a complete cache entry to `listener.newDeviceDetected`. File entries not in `allowed_ids` are discarded and the file is rewritten. `None` means no filter; an empty set discards everything, so pass `None` for an empty registry.
-- `refresh_devices(ids)`: reads `ModuleId`, `Configuration` and `RemoteObjects` of each device (3 attempts of 3 s; retry after 30 s, up to 5 rounds, then the device is reported unavailable and tried again after 1 h, on `EvStarted` or on any packet it sends).
+- `refresh_devices(ids)`: reads `ModuleId`, `Configuration` and `RemoteObjects` of each device (3 attempts of 3 s; retry after 30 s, up to 5 rounds, then the device is reported unavailable). A packet from an unavailable device only reports it available again; it is read again after `EvStarted`, after `searchDevices()` or on its first packet after a cool-down of 1 h.
 - `forget_device(device_id)`: removes the device completely; it returns only when it sends again.
 - `unavailable_device_ids()`: devices currently reported unavailable.
 
@@ -26,7 +26,7 @@ server.forget_device(device_id)                      # drop from store, cache fi
 
 - `newDeviceDetected(device_id, model_type, module_id, configuration, channels)`: idempotent; called on replay and after every successful refresh. Return `False` to signal "not delivered" (the device is offered again later).
 - `deviceRefreshed(device_id)`: the device was read from the bus in this run (follows `newDeviceDetected`).
-- `deviceAvailabilityChanged(device_id, available)`: `False` when all refresh attempts are exhausted, `True` when the device is heard again.
+- `deviceAvailabilityChanged(device_id, available)`: `False` when all refresh attempts are exhausted, `True` when the device is heard again or refreshed successfully after exhaustion.
 
 ### Send queue and priorities
 
